@@ -300,7 +300,7 @@ function censorSwearWords(text, bannedWords) {
     for (const word of sortedWords) {
       const cleanWord = String(word).trim();
       if (!cleanWord) continue;
-      const escapedWord = cleanWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escapedWord = cleanWord.replace(/[.*+?^\${}()|[\]\\]/g, "\\\$&");
       const regex = new RegExp(`(^|[\\s.,!?;:()\\[\\]{}"'/-])(${escapedWord})(?=[\\s.,!?;:()\\[\\]{}"'/-]|$)`, "gi");
 
       filtered = filtered.replace(regex, (fullMatch, prefix, target) => {
@@ -356,7 +356,7 @@ function stripCodeBlockWrapper(text) {
   const raw = text.trim();
   const codeBlockMatch = raw.match(/```(?:[a-zA-Z0-9_-]*\r?\n)?([\s\S]*?)```/);
   if (codeBlockMatch && codeBlockMatch[1] !== undefined) {
-    return codeBlockMatch[1].replace(/^\r?\n/, "").replace(/\r?\n$/, "").trim();
+    return codeBlockMatch[1].replace(/^\r?\n/, "").replace(/\r?\n\$/, "").trim();
   }
   return raw;
 }
@@ -367,8 +367,8 @@ function detectUrlCategory(url, mimeType = "") {
   if (lowerMime.startsWith("video/")) return "video";
 
   const lowerUrl = url.toLowerCase().split("?")[0];
-  if (lowerUrl.match(/\.(jpg|jpeg|png|webp|bmp|heic|heif|gif)$/)) return "photo";
-  if (lowerUrl.match(/\.(mp4|mov|avi|webm|mkv|m4v)$/)) return "video";
+  if (lowerUrl.match(/\.(jpg|jpeg|png|webp|bmp|heic|heif|gif)\$/)) return "photo";
+  if (lowerUrl.match(/\.(mp4|mov|avi|webm|mkv|m4v)\$/)) return "video";
   return "file";
 }
 
@@ -821,7 +821,91 @@ async function summonSubmission(env, targetSubId, includeMedia = true) {
 // =========================================================================
 async function handleTelegramUpdate(update, env) {
   const adminIds = getAdminIds(env);
+  // ---------------------------------------------------------
+  // PREVIEW CHANNEL: AUTO-ATTACH BUTTON TO NON-BOT ADMIN POSTS
+  // ---------------------------------------------------------
+  const incomingPreview = update.channel_post || update.message;
+  if (
+    incomingPreview &&
+    String(incomingPreview.chat.id) === String(env.PREVIEW_GROUP_ID) &&
+    !incomingPreview.from?.is_bot &&
+    !incomingPreview.reply_to_message &&
+    !(incomingPreview.text && incomingPreview.text.startsWith("/"))
+  ) {
+    // Handle multi-photo/video albums sent manually by an admin
+    if (incomingPreview.media_group_id) {
+      const mgKey = `MANUAL_MG_${incomingPreview.media_group_id}`;
+      const isVid = Boolean(incomingPreview.video || incomingPreview.animation);
+      const fileId = incomingPreview.photo
+        ? incomingPreview.photo[incomingPreview.photo.length - 1].file_id
+        : isVid
+        ? (incomingPreview.video || incomingPreview.animation).file_id
+        : null;
 
+      if (fileId) {
+        const item = {
+          message_id: incomingPreview.message_id,
+          type: isVid ? "video" : "photo",
+          file_id: fileId,
+          caption: incomingPreview.caption || ""
+        };
+
+        const existingRaw = await env.MEJAKOPI_KV.get(mgKey);
+        if (!existingRaw) {
+          // First item in album: create ALBUM_DATA and attach the album control button
+          await env.MEJAKOPI_KV.put(mgKey, String(incomingPreview.message_id), {
+            expirationTtl: 300
+          });
+          await env.MEJAKOPI_KV.put(
+            `ALBUM_DATA_${incomingPreview.message_id}`,
+            JSON.stringify([item]),
+            { expirationTtl: CACHE_TTL }
+          );
+          await telegramRequest(env.BOT_TOKEN, "sendMessage", {
+            chat_id: env.PREVIEW_GROUP_ID,
+            text: "🖼️ **Manual Album Preview** *(Click Submit below when all media finishes uploading)*",
+            parse_mode: "Markdown",
+            reply_to_message_id: incomingPreview.message_id,
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "📤 Submit / Post", callback_data: `submit_album_${incomingPreview.message_id}` }]
+              ]
+            }
+          });
+        } else {
+          // Subsequent items in the same album: append to ALBUM_DATA
+          const firstMsgId = existingRaw;
+          const albumRaw = await env.MEJAKOPI_KV.get(`ALBUM_DATA_${firstMsgId}`);
+          if (albumRaw) {
+            const albumList = JSON.parse(albumRaw);
+            if (!albumList.some((m) => m.message_id === item.message_id)) {
+              albumList.push(item);
+              albumList.sort((a, b) => a.message_id - b.message_id);
+              if (item.caption && !albumList[0].caption) {
+                albumList[0].caption = item.caption;
+              }
+              await env.MEJAKOPI_KV.put(
+                `ALBUM_DATA_${firstMsgId}`,
+                JSON.stringify(albumList),
+                { expirationTtl: CACHE_TTL }
+              );
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // Single text, photo, video, or animation sent by an admin
+    await telegramRequest(env.BOT_TOKEN, "editMessageReplyMarkup", {
+      chat_id: env.PREVIEW_GROUP_ID,
+      message_id: incomingPreview.message_id,
+      reply_markup: {
+        inline_keyboard: [[{ text: "📤 Submit / Post", callback_data: "submit_post" }]]
+      }
+    });
+    return;
+  }
   // ---------------------------------------------------------
   // CASE A: PRIVATE DMS (ADMIN COMMANDS vs USER REPLIES)
   // ---------------------------------------------------------
