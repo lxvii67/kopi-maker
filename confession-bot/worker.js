@@ -821,6 +821,7 @@ async function summonSubmission(env, targetSubId, includeMedia = true) {
 // =========================================================================
 async function handleTelegramUpdate(update, env) {
   const adminIds = getAdminIds(env);
+  
   // ---------------------------------------------------------
   // PREVIEW CHANNEL: AUTO-ATTACH BUTTON TO NON-BOT ADMIN POSTS
   // ---------------------------------------------------------
@@ -832,9 +833,9 @@ async function handleTelegramUpdate(update, env) {
     !incomingPreview.reply_to_message &&
     !(incomingPreview.text && incomingPreview.text.startsWith("/"))
   ) {
-    // Handle multi-photo/video albums sent manually by an admin
+    // Handle multi-photo/video albums sent manually by an admin (race-condition safe)
     if (incomingPreview.media_group_id) {
-      const mgKey = `MANUAL_MG_${incomingPreview.media_group_id}`;
+      const mgId = incomingPreview.media_group_id;
       const isVid = Boolean(incomingPreview.video || incomingPreview.animation);
       const fileId = incomingPreview.photo
         ? incomingPreview.photo[incomingPreview.photo.length - 1].file_id
@@ -850,47 +851,51 @@ async function handleTelegramUpdate(update, env) {
           caption: incomingPreview.caption || ""
         };
 
-        const existingRaw = await env.MEJAKOPI_KV.get(mgKey);
-        if (!existingRaw) {
-          // First item in album: create ALBUM_DATA and attach the album control button
-          await env.MEJAKOPI_KV.put(mgKey, String(incomingPreview.message_id), {
-            expirationTtl: 300
-          });
+        // Save each photo/video under its own unique key so parallel webhooks never overwrite each other
+        await env.MEJAKOPI_KV.put(
+          `MANUAL_MG_${mgId}_${item.message_id}`,
+          JSON.stringify(item),
+          { expirationTtl: 300 }
+        );
+
+        // Wait briefly for the other images in the album to finish arriving
+        await sleep(1500);
+
+        const listed = await env.MEJAKOPI_KV.list({ prefix: `MANUAL_MG_${mgId}_` });
+        const allItems = [];
+        for (const key of listed.keys) {
+          const raw = await env.MEJAKOPI_KV.get(key.name);
+          if (raw) allItems.push(JSON.parse(raw));
+        }
+
+        allItems.sort((a, b) => a.message_id - b.message_id);
+        const firstItem = allItems[0];
+
+        // Only the Worker handling the FIRST message in the album posts the Submit button
+        if (firstItem && firstItem.message_id === item.message_id) {
+          // Move caption to index 0 if the user attached it to another photo
+          if (!allItems[0].caption) {
+            const withCaption = allItems.find((m) => m.caption);
+            if (withCaption) allItems[0].caption = withCaption.caption;
+          }
+
           await env.MEJAKOPI_KV.put(
-            `ALBUM_DATA_${incomingPreview.message_id}`,
-            JSON.stringify([item]),
+            `ALBUM_DATA_${firstItem.message_id}`,
+            JSON.stringify(allItems),
             { expirationTtl: CACHE_TTL }
           );
+
           await telegramRequest(env.BOT_TOKEN, "sendMessage", {
             chat_id: env.PREVIEW_GROUP_ID,
-            text: "🖼️ **Manual Album Preview** *(Click Submit below when all media finishes uploading)*",
+            text: `🖼️ **Manual Album Preview** (${allItems.length} media)`,
             parse_mode: "Markdown",
-            reply_to_message_id: incomingPreview.message_id,
+            reply_to_message_id: firstItem.message_id,
             reply_markup: {
               inline_keyboard: [
-                [{ text: "📤 Submit / Post", callback_data: `submit_album_${incomingPreview.message_id}` }]
+                [{ text: "📤 Submit / Post", callback_data: `submit_album_${firstItem.message_id}` }]
               ]
             }
           });
-        } else {
-          // Subsequent items in the same album: append to ALBUM_DATA
-          const firstMsgId = existingRaw;
-          const albumRaw = await env.MEJAKOPI_KV.get(`ALBUM_DATA_${firstMsgId}`);
-          if (albumRaw) {
-            const albumList = JSON.parse(albumRaw);
-            if (!albumList.some((m) => m.message_id === item.message_id)) {
-              albumList.push(item);
-              albumList.sort((a, b) => a.message_id - b.message_id);
-              if (item.caption && !albumList[0].caption) {
-                albumList[0].caption = item.caption;
-              }
-              await env.MEJAKOPI_KV.put(
-                `ALBUM_DATA_${firstMsgId}`,
-                JSON.stringify(albumList),
-                { expirationTtl: CACHE_TTL }
-              );
-            }
-          }
         }
       }
       return;
