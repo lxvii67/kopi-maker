@@ -3,3 +3,5 @@
 wrangler.toml
 node_modules/
 .DS_Store
+confession-bot/wrangler.jsonc
+enquiries-bot/wrangler.jsonc
